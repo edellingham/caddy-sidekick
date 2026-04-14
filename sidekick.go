@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -1020,7 +1021,16 @@ func (Sidekick) CaddyModule() caddy.ModuleInfo {
 }
 
 // ServeHTTP implements the caddy.Handler interface.
-func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logger.Error("sidekick recovered from panic, passing through to backend",
+				zap.Any("panic", rec),
+				zap.String("path", r.URL.Path))
+			err = next.ServeHTTP(w, r)
+		}
+	}()
+
 	bypass := false
 	startTime := time.Now()
 	s.logger.Debug("HTTP Version", zap.String("Version", r.Proto))
@@ -1118,13 +1128,30 @@ func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 				s.logger.Debug("Serving cached data with existing encoding",
 					zap.String("encoding", cachedEncoding))
 			} else {
-				// Client doesn't accept the cached encoding
-				// For now, serve uncompressed (we'd need to decompress first to recompress)
-				// This is a rare edge case
-				selectedEncoding = ""
-				dataToServe = cacheData
-				s.logger.Debug("Client doesn't accept cached encoding, serving anyway",
-					zap.String("cachedEncoding", cachedEncoding))
+				// Client doesn't accept the cached encoding — decompress before serving
+				var decompressed []byte
+				var decompErr error
+				switch cachedEncoding {
+				case "gzip":
+					decompressed, decompErr = DecompressGzip(cacheData)
+				case "br":
+					decompressed, decompErr = DecompressBrotli(cacheData)
+				default:
+					decompErr = fmt.Errorf("unsupported encoding: %s", cachedEncoding)
+				}
+				if decompErr != nil {
+					s.logger.Warn("Failed to decompress cached data, serving as-is",
+						zap.String("cachedEncoding", cachedEncoding),
+						zap.Error(decompErr))
+					selectedEncoding = cachedEncoding
+					dataToServe = cacheData
+				} else {
+					selectedEncoding = ""
+					dataToServe = decompressed
+					s.logger.Debug("Decompressed cached data for client",
+						zap.String("cachedEncoding", cachedEncoding),
+						zap.Int("decompressedSize", len(decompressed)))
+				}
 			}
 		} else {
 			// Cached data is not compressed, compress based on client preference
@@ -1257,7 +1284,7 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 	reqHdr := r.Header
 	token := reqHdr.Get(s.PurgeHeader)
 
-	if s.PurgeToken != "" && token != s.PurgeToken {
+	if s.PurgeToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.PurgeToken)) != 1 {
 		s.logger.Warn("sidekick - purge - invalid token", zap.String("path", r.URL.Path))
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return nil
@@ -1273,7 +1300,7 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 		defer func() {
 			_ = r.Body.Close()
 		}()
-		bodyBytes, err := io.ReadAll(r.Body)
+		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20)) // 1MB limit
 		if err != nil {
 			s.logger.Error("Error reading purge request body", zap.Error(err))
 			http.Error(w, "Bad Request", http.StatusBadRequest)

@@ -75,6 +75,12 @@ func NewStorage(loc string, ttl int, memItemMaxSize int, memMaxSize int, memMaxC
 
 	// Initialize memory cache
 	memCache := NewMemoryCache[string, *MemoryCacheItem](s.memMaxCount, s.memMaxSize)
+	memCache.OnEvict = func(key string) {
+		// Clean up per-key mutex when item is evicted from memory cache.
+		// Called under the MemoryCache write lock — safe to touch keyMutexes
+		// since it uses its own separate mutex.
+		s.cleanupKeyMutex(key)
+	}
 	s.memCache.Store(memCache)
 
 	// Create cache directory if it doesn't exist
@@ -373,7 +379,15 @@ func (s *Storage) Purge(key string) error {
 func (s *Storage) Flush() error {
 	// Clear memory cache
 	memCache := NewMemoryCache[string, *MemoryCacheItem](s.memMaxCount, s.memMaxSize)
+	memCache.OnEvict = func(key string) {
+		s.cleanupKeyMutex(key)
+	}
 	s.memCache.Store(memCache)
+
+	// Clear all key mutexes
+	s.keyMutexesMu.Lock()
+	s.keyMutexes = make(map[string]*sync.RWMutex)
+	s.keyMutexesMu.Unlock()
 
 	// Clear disk cache
 	s.fileMu.Lock()

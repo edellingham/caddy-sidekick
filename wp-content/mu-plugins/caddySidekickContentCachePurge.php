@@ -62,8 +62,11 @@ function sidekick_purge_paths(array $paths) {
     }
 
     $response = wp_remote_post($url, [
-        'body' => ['paths' => array_values(array_unique($paths))],
-        'headers' => [$conf['header'] => $conf['token']],
+        'body' => wp_json_encode(['paths' => array_values(array_unique($paths))]),
+        'headers' => [
+            $conf['header'] => $conf['token'],
+            'Content-Type'  => 'application/json',
+        ],
         'sslverify' => false,
         'timeout' => 3,
     ]);
@@ -85,6 +88,9 @@ function sidekick_purge_paths_for_post($post_id) {
     }
 
     $paths = [];
+
+    // Home page (new/updated posts affect it)
+    $paths[] = "/";
 
     // Single post
     $link = wp_make_link_relative(get_permalink($post_id));
@@ -131,6 +137,16 @@ add_action('transition_post_status', function ($new, $old, $post) {
         sidekick_purge_paths(sidekick_purge_paths_for_post($post->ID));
     }
 }, 10, 3);
+
+/**
+* Purge when posts are deleted.
+*/
+add_action('delete_post', function ($post_id) {
+    $post = get_post($post_id);
+    if ($post && $post->post_type !== 'revision') {
+        sidekick_purge_paths(sidekick_purge_paths_for_post($post_id));
+    }
+});
 
 /**
 * Purge when comments are added.

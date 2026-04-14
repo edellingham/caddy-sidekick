@@ -13,6 +13,10 @@ type MemoryCache[K comparable, V any] struct {
 	ll          *list.List
 	cache       map[K]*list.Element
 	currentCost int64
+
+	// OnEvict is called when an item is removed from the cache (eviction or delete).
+	// It is called under the cache's write lock — do not call back into the cache.
+	OnEvict func(key K)
 }
 
 type entry[K comparable, V any] struct {
@@ -112,6 +116,9 @@ func (c *MemoryCache[K, V]) removeElement(e *list.Element) {
 	ent := e.Value.(*entry[K, V])
 	delete(c.cache, ent.key)
 	c.currentCost -= int64(ent.cost)
+	if c.OnEvict != nil {
+		c.OnEvict(ent.key)
+	}
 }
 
 func (c *MemoryCache[K, V]) evictByCount() {
